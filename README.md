@@ -14,7 +14,7 @@ let you manage keys, approvals and history. No more plaintext `.env` files lying
 > anything running as your user can otherwise ask the keyring directly. See
 > [Threat model, honestly](#threat-model-honestly).
 
-Linux (GNOME Keyring) for now; macOS (Keychain) is planned and the code is written to be portable.
+Linux (GNOME Keyring) only for now. The protections described below rely on Linux features (seccomp, bubblewrap).
 
 ## Screenshots
 
@@ -77,17 +77,17 @@ flowchart LR
 
 ```bash
 git clone https://github.com/Current-cmd/Keyring.git claude-vault && cd claude-vault
-uv sync                                        # add --extra model for the Laya decision model
-cp systemd/claude-vault.service ~/.config/systemd/user/
-systemctl --user enable --now claude-vault
-claude mcp add --scope user claude-vault -- /usr/bin/env -u PYTHONPATH $PWD/.venv/bin/claude-vault-mcp
-claude-vault add OPENAI_API_KEY --policy ask   # value at a hidden prompt, never through Claude
-claude-vault telegram setup                    # optional but recommended; then restart the daemon
+./scripts/deploy.sh                            # installs a copy in ~/.local/share/claude-vault-app, starts the daemon
+CV=~/.local/share/claude-vault-app/venv/bin
+claude mcp add --scope user claude-vault -- /usr/bin/env -u PYTHONPATH $CV/claude-vault-mcp
+$CV/claude-vault add OPENAI_API_KEY --policy ask   # value at a hidden prompt, never through Claude
+$CV/claude-vault telegram setup                    # needed to approve anything; then restart the daemon
+$CV/claude-vault protect install                   # Claude Code sandbox + deny rules + guard hooks
+$CV/claude-vault doctor
 ```
 
-Then ask Claude Code for the task ("list my OpenAI models"). Add the [deny rules](#threat-model-honestly) to
-`~/.claude/settings.json` and turn on Claude Code's sandbox. Full details in [Setup](#setup) and, for the desktop
-app, [app/README.md](app/README.md).
+Then start a new Claude Code session and ask for the task ("list my OpenAI models"). Full details in
+[Setup](#setup) and, for the desktop app, [app/README.md](app/README.md).
 
 ## Daily use
 
@@ -125,53 +125,69 @@ In Claude Code just ask for the task ("list my OpenAI models"); Claude calls `ru
 
 ```bash
 cd ~/Developer/claude-vault
-uv sync --extra model                       # Laya + a PyTorch build that supports the GTX 1060
-cp systemd/claude-vault.service ~/.config/systemd/user/
-systemctl --user enable --now claude-vault
-claude mcp add --scope user claude-vault -- /usr/bin/env -u PYTHONPATH $PWD/.venv/bin/claude-vault-mcp
-claude-vault telegram setup                 # bot token at a hidden prompt; then restart the daemon
+uv sync --extra model                 # dev venv (Laya + a PyTorch build that supports the GTX 1060), for tests
+git commit ...                        # deploy refuses uncommitted changes
+./scripts/deploy.sh                   # non-editable install in ~/.local/share/claude-vault-app, installs + restarts the unit
+claude mcp add --scope user claude-vault -- /usr/bin/env -u PYTHONPATH \
+    ~/.local/share/claude-vault-app/venv/bin/claude-vault-mcp
+claude-vault telegram setup           # bot token at a hidden prompt; then restart the daemon
+claude-vault protect install          # Claude Code sandbox + deny rules + guard hooks (start a new session after)
+claude-vault doctor                   # says "protected" only if every check passes
 ```
+
+Run `deploy.sh`, `telegram setup` and `protect install` in your own terminal, not through Claude. The daemon runs
+from a copy outside the repo, so editing `src/` changes nothing until you deploy again. (`claude-vault` here is
+`~/.local/share/claude-vault-app/venv/bin/claude-vault`; put it on your PATH or call it by that path.)
 
 ## Threat model, honestly
 
-What it protects against:
-* keys sitting in plaintext files, shell history, or Claude's context / transcripts
-* Claude *accidentally* printing a key (output scrubbing covers raw, base64 at any alignment, URL, hex, JSON)
-* risky or unusual uses going unnoticed (rules, Laya, Telegram approvals and alerts)
-* silent edits to the history: entries are HMAC-signed with a key in the keyring and numbered; the daemon checks
-  the log every 10 minutes, alerts you on Telegram if it fails, and posts an hourly *anchor* (entry number + hash)
-  to Telegram so deleting the newest entries is detectable too
+Two different promises, depending on one setting:
 
-What it does **not** fully protect against:
-* **Network egress isn't sandboxed.** Ubuntu 24.04's AppArmor blocks unprivileged network namespaces, so commands
-  can't be confined to specific hosts without root. The allowlist is what limits where an `allow` key can be sent.
-* An approved command that legitimately receives a key can of course use it; only approve what you'd run yourself.
-* Any program running as your user can ask the keyring for a value. Claude's own Bash tool runs as you, so add the
-  Claude Code deny rules below and keep important keys on `ask`.
-* A command that deliberately transforms a key (e.g. reversing it) can get past the scrubber. That's why such
-  commands are flagged by the rules and sent to you.
-* Laya learns from *your* decisions. If you approve bad requests, it learns bad habits. Retrained versions are kept
-  and you can roll back on the Model page.
-* Telegram's servers see approval messages: key names and command text, never values. Very long commands are shown
-  as start + end with the length, so check unusual ones in the web UI.
-* Someone running as your user who can read the keyring could forge audit entries; the Telegram anchors are the
-  part that stays out of their reach.
+* **Without Claude Code's sandbox** the vault guards against *accidents*: keys never sit in files or in Claude's
+  context, output is scrubbed, every use is gated and audited. But Claude's Bash tool runs as you, and anything
+  running as you can read the GNOME keyring over D-Bus, edit the vault's files, or restart the daemon. A
+  misbehaving or prompt-injected agent can go around the vault.
+* **With the sandbox** (`claude-vault protect install`, check with `claude-vault doctor`) Claude's commands run in
+  bubblewrap with every Unix socket blocked (so no D-Bus/keyring, no systemd user manager, no docker.sock), the
+  vault's and keyring's files hidden, writes limited to the project and temp dirs, and no way to run unsandboxed
+  (`allowUnsandboxedCommands: false`, `failIfUnavailable: true`). The vault's MCP server runs outside the sandbox,
+  so `run_with_secrets` is then the only way to use a key. A PreToolUse hook adds a second, weaker layer of
+  pattern checks and explains refusals to Claude.
 
-Recommended `~/.claude/settings.json` deny rules (stop Claude reading the keyring or the vault's files directly):
+What the vault does for every command it runs:
+* minimal environment: no `DBUS_SESSION_BUS_ADDRESS`, `LD_PRELOAD`, `BASH_ENV`, `NODE_OPTIONS`, `PYTHON*`... only
+  `HOME`, locale, `TERM`, a fixed system `PATH`, the requested keys and any variable a key explicitly passes
+  through (`env_passthrough`, e.g. `SSH_AUTH_SOCK`)
+* the calling agent's `PATH` is ignored; the program a command starts is resolved, shown on the approval card
+  (with a warning and hash if it isn't a root-owned system program), audited, and bound into "always allow"
+* a seccomp filter forbids creating Unix sockets, so an approved command for key A can't read key B from the
+  keyring (per-key opt-out `allow_unix_sockets` for ssh-agent users)
+* `allow` keys auto-run only a simple command that fully matches the key's allowlist **and** starts a root-owned
+  system program; it then runs without a shell, with `$NAME` expanded exactly
+* output is scrubbed against **every** stored key (raw, base64 at any alignment, URL, hex with any separator,
+  JSON, plus cheap transforms), after stripping ANSI codes and invisible characters; redactions are counted,
+  audited and alerted
+* approval cards show control/bidi characters as `\u{...}`; commands too long to show in full can only be denied
+* the audit log is HMAC-signed, numbered, checked every 10 minutes, with hourly anchors sent to Telegram
 
-```json
-{
-  "permissions": {
-    "deny": [
-      "Bash(secret-tool:*)", "Bash(keyring:*)", "Bash(python -m keyring:*)", "Bash(python3 -m keyring:*)",
-      "Bash(claude-vault:*)", "Bash(*/claude-vault:*)",
-      "Read(~/.config/claude-vault/**)", "Edit(~/.config/claude-vault/**)",
-      "Read(~/.local/state/claude-vault/**)", "Edit(~/.local/state/claude-vault/**)",
-      "Edit(~/.local/share/claude-vault/**)", "Edit(~/Developer/claude-vault/src/**)"
-    ]
-  }
-}
-```
+What it does **not** protect against:
+* **An approved command can use the key it was given**, including sending it somewhere else or writing it to a
+  file. Network egress isn't filtered per key yet. Only approve what you'd run yourself; the allowlist is what
+  limits where an `allow` key can go.
+* **`/proc/<pid>/environ`** of a running approved command is readable by other processes running as you (outside
+  the sandbox).
+* **docker / lxd group membership is root-equivalent.** Inside the sandbox their sockets are blocked; anything
+  running as you outside it can use them to read every file.
+* A command that deliberately transforms a key in an unusual way can get past the scrubber.
+* Laya learns from *your* decisions; bad approvals teach it bad habits. It never auto-approves a program that
+  hasn't been used with that key before, labels from the Keyring app need a Telegram code, and old versions can be
+  rolled back on the Model page.
+* Telegram's servers see approval messages (key names and command text, never values). Whoever controls your
+  Telegram account can approve requests. Never give a one-time code to Claude.
+* Someone running as you outside the sandbox who can read the keyring could forge audit entries; the Telegram
+  anchors are the part that stays out of their reach.
+* The sandbox applies to Claude Code sessions that use these settings. Other agents or tools you run as yourself
+  aren't covered.
 
 ## Development
 
