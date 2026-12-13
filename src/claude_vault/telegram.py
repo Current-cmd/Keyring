@@ -45,17 +45,37 @@ async def _call(client: httpx.AsyncClient, token: str, method: str, **params: An
     return data["result"]
 
 
+MAX_REVIEWABLE = 1500  # longer commands can't be shown whole on a phone, so they can't be approved there
+
+
+def visible(text: str) -> str:
+    """Show control and invisible format characters (bidi overrides, zero-width...) as \\u{...} so the text you
+    approve is the text that runs."""
+    import unicodedata
+    return "".join(c if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf") else f"\\u{{{ord(c):04x}}}"
+                   for c in text)
+
+
+def reviewable(req: Request) -> bool:
+    return len(visible(req.command)) <= MAX_REVIEWABLE
+
+
 def _fmt_request(req: Request, rule: RuleResult, model: ModelVerdict | None) -> str:
+    from .execenv import describe_program
+    cmd = visible(req.command)
+    who = req.client.get("name") if isinstance(req.client, dict) else None
     lines = [
-        "🔑 Claude wants to use: " + ", ".join(sorted(set(req.secrets))),
+        "🔑 Claude wants to use: " + ", ".join(sorted(set(req.secrets))) + (f"  ({who})" if who else ""),
         "",
         "Command:",
-        (req.command if len(req.command) <= 1500 else
-         f"{req.command[:900]}\n…[{len(req.command) - 1400} chars hidden – command is {len(req.command)} chars long, "
-         f"check it in the web UI]…\n{req.command[-500:]}"),
+        (cmd if len(cmd) <= MAX_REVIEWABLE else
+         f"{cmd[:900]}\n…[{len(cmd) - 1400} chars hidden]…\n{cmd[-500:]}\n\n"
+         f"🚫 Too long to review here ({len(cmd)} chars), so it can only be denied. "
+         "Ask Claude to split it into smaller commands."),
         "",
-        f"Reason: {req.reason[:300] or '(none given)'}",
-        f"Folder: {req.cwd}",
+        f"Program: {describe_program(req.program)}",
+        f"Reason: {visible(req.reason[:300]) or '(none given)'}",
+        f"Folder: {visible(req.cwd or '')}",
     ]
     if rule.danger:
         lines += ["", "⚠️ " + "; ".join(rule.reasons)]
@@ -77,6 +97,7 @@ class TelegramBot:
         self.timeout = approval_timeout_s
         self._client = httpx.AsyncClient()
         self._pending: dict[str, asyncio.Future[str]] = {}
+        self._deny_only: set[str] = set()
         self._offset = 0
 
     @classmethod
@@ -103,11 +124,13 @@ class TelegramBot:
         rid = pysecrets.token_hex(8)
         fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
-        keyboard = {"inline_keyboard": [[
-            {"text": "✅ Approve", "callback_data": f"a:{rid}"},
-            {"text": "⛔ Deny", "callback_data": f"d:{rid}"},
-        ]]}
-        if not rule.danger:
+        if not reviewable(req):
+            self._deny_only.add(rid)
+        row = [{"text": "⛔ Deny", "callback_data": f"d:{rid}"}]
+        if reviewable(req):
+            row.insert(0, {"text": "✅ Approve", "callback_data": f"a:{rid}"})
+        keyboard = {"inline_keyboard": [row]}
+        if not rule.danger and reviewable(req):
             keyboard["inline_keyboard"].append([{"text": "♾ Always allow this exact command", "callback_data": f"w:{rid}"}])
         text = _fmt_request(req, rule, model) + f"\n\n⏳ Auto-deny in {int(self.timeout)}s"
         try:
@@ -129,6 +152,7 @@ class TelegramBot:
                 answer = "timeout"
         finally:
             self._pending.pop(rid, None)
+            self._deny_only.discard(rid)
         label = {"approve": "✅ Approved", "always": "♾ Approved (always)", "deny": "⛔ Denied",
                  "timeout": "⌛ Timed out – denied"}[answer]
         if via_app and answer != "timeout":
@@ -154,7 +178,10 @@ class TelegramBot:
         fut = self._pending.get(rid)
         if fut is None or fut.done():
             return (cq["id"], "This request already expired")
-        fut.set_result({"a": "approve", "d": "deny", "w": "always"}.get(action, "deny"))
+        answer = {"a": "approve", "d": "deny", "w": "always"}.get(action, "deny")
+        if rid in self._deny_only and answer != "deny":
+            answer = "deny"  # too long to have been reviewed on the phone
+        fut.set_result(answer)
         return (cq["id"], "Done")
 
     async def poll_forever(self) -> None:

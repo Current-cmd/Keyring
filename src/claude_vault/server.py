@@ -63,7 +63,7 @@ async def run_with_secrets(command: str, secrets: list[str], reason: str, ctx: C
         pass
     approval_wait = int(settings.load().get("telegram", {}).get("approval_timeout_s", 120))
     body = {"command": command, "secrets": secrets, "reason": reason,
-            "cwd": cwd or os.getcwd(), "timeout": timeout_s, "path": os.environ.get("PATH"), "client": client_info}
+            "cwd": cwd or os.getcwd(), "timeout": timeout_s, "client": client_info}
     try:
         async with _client() as c:
             r = await c.post("/run", json=body, timeout=timeout_s + approval_wait + 30)

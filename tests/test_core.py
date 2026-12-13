@@ -342,8 +342,17 @@ def test_service_injects_scrubs_and_audits(tmp_path):
 
     (tmp_path / "len.sh").write_text('#!/bin/bash\ntest "${#K}" -gt 10 && echo length-ok\n')
     (tmp_path / "len.sh").chmod(0o700)
+    # a script you (or Claude) can edit is not a system program: never auto-run, even when allowlisted
     res = run(v.run_with_secrets(Request("./len.sh", ["K"], cwd=str(tmp_path))))
-    assert res["ok"] and res["exit_code"] == 0 and "length-ok" in res["stdout"]
+    assert res["ok"] is False and "root-owned" in " ".join(res["reasons"])
+
+    # a root-owned program matching the allowlist auto-runs, without a shell, with the key expanded exactly
+    s.update("K", allow_cmd=r"expr length \$K")
+    res = run(v.run_with_secrets(Request("expr length $K", ["K"], cwd=str(tmp_path))))
+    assert res["ok"] and res["exit_code"] == 0 and res["stdout"].strip() == str(len(SECRET))
+    e = AuditLog().tail(1)[0]
+    assert e["program"] == os.path.realpath("/usr/bin/expr") and e["shell"] is False and e["redactions"] == 0
+    s.update("K", allow_cmd=r"\./len\.sh")
 
     # complex command with an allow key -> needs a human -> none -> denied
     res = run(v.run_with_secrets(Request('test "${#K}" -gt 10 && echo length-ok', ["K"], cwd=str(tmp_path))))
@@ -356,16 +365,24 @@ def test_service_injects_scrubs_and_audits(tmp_path):
     assert all(SECRET not in json.dumps(e) for e in log.iter())
 
 
-def test_service_scrubs_output_of_allowed_command(tmp_path):
+def test_service_scrubs_output_of_approved_command(tmp_path):
     s = Store()
-    s.add("K", SECRET, policy="allow", allow_cmd=r"/[a-zA-Z0-9/_-]+/leak\.sh")
+    s.add("K", SECRET, policy="ask")
+    other = "other-key-value-9876543210"
+    s.add("J", other, policy="ask")  # not requested, but must be scrubbed too
     script = tmp_path / "leak.sh"
-    script.write_text('#!/bin/bash\necho "token=$K"\necho -n "$K" | base64\n')
+    script.write_text('#!/bin/bash\necho "token=$K"\necho -n "$K" | base64\n'
+                      f"printf 'found {other[:5]}\\033[31m\\033[0m{other[5:]}\\n'\n"
+                      + 'echo "J is ${J:-unset}"\n')
     script.chmod(0o700)
-    res = run(Vault(store=s).run_with_secrets(Request(f"{script}", ["K"], cwd=str(tmp_path))))
-    assert res["ok"]
-    assert SECRET not in res["stdout"]
+    h = FakeHuman("approve")
+    res = run(Vault(store=s, human=h).run_with_secrets(Request(f"{script}", ["K"], cwd=str(tmp_path))))
+    assert res["ok"] and h.asked == 1
+    assert SECRET not in res["stdout"] and other not in res["stdout"]
     assert res["stdout"].count("[REDACTED:K]") == 2
+    assert "[REDACTED:J]" in res["stdout"]  # split by ANSI colour codes, still caught
+    assert "J is unset" in res["stdout"]  # only requested keys are injected
+    assert res["redactions"] == 3 and AuditLog().tail(1)[0]["redactions"] == 3
 
 
 def test_unknown_key_is_denied_and_logged():
@@ -399,8 +416,8 @@ def test_huge_output_is_capped_without_buffering_everything(tmp_path):
 def test_runner_failure_is_audited():
     """Verifier bug #4: a bad cwd raised after approval and left no audit entry."""
     s = Store()
-    s.add("K", SECRET, policy="allow", allow_cmd=r"true")
-    res = run(Vault(store=s).run_with_secrets(Request("true", ["K"], cwd="/does/not/exist")))
+    s.add("K", SECRET, policy="allow", allow_cmd=r"/usr/bin/true")
+    res = run(Vault(store=s).run_with_secrets(Request("/usr/bin/true", ["K"], cwd="/does/not/exist")))
     assert res["ok"] is False and "does not exist" in res["error"]
     e = AuditLog().tail(1)[0]
     assert e["approved"] and e.get("error")
@@ -550,3 +567,96 @@ def test_wiping_log_before_first_anchor_is_detected():
     log.path.write_text("")
     ok, _, msg = AuditLog().verify()
     assert not ok and "deleted" in msg
+
+
+# ---- runner hygiene (competitor review, Phase C) ----------------------------
+
+def test_child_env_is_minimal_and_path_fixed(tmp_path, monkeypatch):
+    from claude_vault import runner
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    monkeypatch.setenv("LD_PRELOAD", "/tmp/evil.so")
+    monkeypatch.setenv("BASH_ENV", str(tmp_path / "evil.sh"))
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
+    (tmp_path / "evil.sh").write_text("echo BASH_ENV-RAN\n")
+    res = runner.run("env", {"K": SECRET}, cwd=str(tmp_path), timeout=10)
+    env = dict(l.split("=", 1) for l in res.stdout.splitlines() if "=" in l)
+    assert "DBUS_SESSION_BUS_ADDRESS" not in env and "LD_PRELOAD" not in env and "BASH_ENV" not in env
+    assert "SSH_AUTH_SOCK" not in env and "BASH_ENV-RAN" not in res.stdout
+    from claude_vault.execenv import SAFE_PATH
+    assert env["PATH"] == SAFE_PATH
+    res = runner.run("echo $SSH_AUTH_SOCK", {}, cwd=str(tmp_path), timeout=10, passthrough=["SSH_AUTH_SOCK"])
+    assert res.stdout.strip() == "/tmp/agent.sock"
+
+
+def test_fake_binary_on_agent_path_is_never_used(tmp_path, monkeypatch):
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "curl").write_text("#!/bin/sh\necho FAKE-CURL\n")
+    (fake / "curl").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    from claude_vault import runner
+    from claude_vault.execenv import resolve_program
+    res = runner.run("curl --version", {}, cwd=str(tmp_path), timeout=10)
+    assert "FAKE-CURL" not in res.stdout
+    prog = resolve_program("curl --version", str(tmp_path))
+    assert prog["path"] and prog["path"].startswith(("/usr/", "/bin/")) and prog["root_owned"]
+    mine = resolve_program(f"{fake}/curl -s", str(tmp_path))
+    assert mine["path"] == str(fake / "curl") and not mine["root_owned"] and len(mine["sha256"]) == 64
+
+
+def test_unix_sockets_blocked_in_child(tmp_path):
+    from claude_vault import runner
+    code = "import socket\ntry:\n socket.socket(socket.AF_UNIX); print('OPEN')\nexcept OSError: print('BLOCKED')"
+    (tmp_path / "t.py").write_text(code)
+    res = runner.run("/usr/bin/python3 t.py", {}, cwd=str(tmp_path), timeout=20)
+    assert res.stdout.strip() == "BLOCKED"
+    res = runner.run("/usr/bin/python3 t.py", {}, cwd=str(tmp_path), timeout=20, allow_unix_sockets=True)
+    assert res.stdout.strip() == "OPEN"
+
+
+def test_split_simple_matches_bash():
+    from claude_vault.policy import split_simple
+    words = split_simple('curl -H "Authorization: Bearer $K" \'$K\' "" a"b"c ${K}', {"K": "v a l"})
+    assert words == ["curl", "-H", "Authorization: Bearer v a l", "$K", "", "abc", "v a l"]
+
+
+def test_hidden_characters_block_autorun_and_are_shown():
+    from claude_vault.policy import simple_command_problems
+    from claude_vault.telegram import visible
+    cmd = "curl https://api.example.com/\u202emoc.live"
+    assert "contains control or invisible characters" in simple_command_problems(cmd, ["K"])
+    assert "\\u{202e}" in visible(cmd)
+
+
+def test_unreviewable_command_cannot_be_approved_on_telegram():
+    from claude_vault.telegram import TelegramBot, reviewable
+    req = Request("echo " + "x" * 3000, ["K"])
+    assert not reviewable(req)
+    bot = TelegramBot("t", 1)
+    fut = asyncio.new_event_loop().create_future()
+    bot._pending["r1"], bot._deny_only = fut, {"r1"}
+    bot._handle_update({"callback_query": {"id": "c", "from": {"id": 1}, "message": {"chat": {"id": 1}},
+                                           "data": "a:r1"}})
+    assert fut.result() == "deny"
+
+
+def test_malformed_remembered_file_means_ask(tmp_path):
+    from claude_vault import decide as d, paths
+    paths.ensure_private_dir(paths.config_dir())
+    (paths.config_dir() / "remembered.json").write_text("{not json")
+    assert d.load_remembered() == {}
+    o = run(d.decide(Request("make x", ["K"]), [meta()], model=None, human=None))
+    assert not o.approved and o.decided_by == "none"
+
+
+def test_model_never_auto_approves_a_new_program():
+    o = run(decide(Request("ls", ["K"]), [meta()], model=FakeModel("approve"), human=None,
+                   context={"new_program": True}))
+    assert not o.approved and o.decided_by == "none"
+
+
+def test_blocked_key_names_refused():
+    import pytest as _pytest
+    for bad in ("LD_PRELOAD", "BASH_ENV", "PYTHONPATH", "NODE_OPTIONS"):
+        with _pytest.raises(VaultError):
+            Store().add(bad, "v")

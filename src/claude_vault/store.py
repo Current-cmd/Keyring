@@ -44,7 +44,11 @@ class KeyMeta:
     name: str
     policy: str = "ask"
     description: str = ""
-    allow_cmd: str = ""  # optional regex the command must match (re.search)
+    allow_cmd: str = ""  # optional regex the command must FULLY match
+    # extra variables from the daemon's environment this key's commands may see (e.g. SSH_AUTH_SOCK, GH_CONFIG_DIR)
+    env_passthrough: list[str] = field(default_factory=list)
+    # let commands using this key open Unix sockets (needed for ssh-agent); off = seccomp blocks D-Bus, docker.sock...
+    allow_unix_sockets: bool = False
     created: str = field(default_factory=_now)
     updated: str = field(default_factory=_now)
 
@@ -53,6 +57,13 @@ class KeyMeta:
             raise VaultError(
                 f"invalid key name {self.name!r}: use UPPER_SNAKE_CASE (A-Z, 0-9, _), max 64 chars"
             )
+        from .execenv import blocked_name
+        if blocked_name(self.name):
+            raise VaultError(f"{self.name} is a variable that changes how shells or programs behave; pick another name")
+        for v in self.env_passthrough:
+            if not NAME_RE.match(v) or blocked_name(v):
+                raise VaultError(f"can't pass through {v!r}: not a plain variable name, or one that changes how "
+                                 "shells or programs behave")
         if self.policy not in POLICIES:
             raise VaultError(f"invalid policy {self.policy!r}: choose one of {', '.join(POLICIES)}")
         if self.allow_cmd:
@@ -198,6 +209,15 @@ class Store:
             if v is None:
                 raise VaultError(f"keyring has no value for {n}")
             out[n] = v
+        return out
+
+    def _reveal_all_for_scrub(self) -> dict[str, str]:
+        """Every stored value, for redaction only (a command for key A must not leak key B either)."""
+        out: dict[str, str] = {}
+        for m in self._load().values():
+            v = keyring.get_password(SERVICE, m.name)
+            if v:
+                out[m.name] = v
         return out
 
     # Internal secrets (Telegram token etc.) are not in policy.toml and can never

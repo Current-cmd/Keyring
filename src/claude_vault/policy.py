@@ -24,7 +24,9 @@ Outcome:
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
+from typing import Any
 
 from .store import KeyMeta
 
@@ -125,19 +127,74 @@ def _scan(command: str) -> tuple[list[str], list[str]]:
     return sorted(problems), refs
 
 
+def hidden_chars(text: str) -> bool:
+    """Control or invisible format characters (bidi overrides, zero-width...) that can make the command a human
+    sees differ from the one that runs."""
+    return any(unicodedata.category(c) in ("Cc", "Cf") and c not in "\n\t" for c in text)
+
+
 def simple_command_problems(command: str, names: list[str]) -> list[str]:
     """Why a command is NOT a simple command safe to auto-run (empty list = simple)."""
     stripped = command.strip()
     if not stripped:
         return ["empty command"]
     problems, refs = _scan(stripped)
+    if hidden_chars(stripped):
+        problems.append("contains control or invisible characters")
     others = sorted(set(refs) - set(names))
     if others:
         problems.append(f"references other variables: {', '.join('$' + o for o in others)}")
     return problems
 
 
-def evaluate(command: str, metas: list[KeyMeta]) -> RuleResult:
+def split_simple(command: str, values: dict[str, str]) -> list[str]:
+    """Split a command that passed simple_command_problems into argv the way bash would, expanding only
+    $NAME / ${NAME} outside single quotes. Used to run auto-allowed commands without a shell."""
+    words: list[str] = []
+    cur: list[str] = []
+    have = False  # current word started (so '' gives an empty argument)
+    i, n, state = 0, len(command), None
+    while i < n:
+        c = command[i]
+        if state == "'":
+            if c == "'":
+                state = None
+            else:
+                cur.append(c)
+            i += 1
+            continue
+        if c == "$":
+            m = re.match(r"\$(\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))", command[i:])
+            if not m or (m.group(2) or m.group(3)) not in values:
+                raise ValueError("unexpected expansion in a simple command")
+            cur.append(values[m.group(2) or m.group(3)])
+            have = True
+            i += len(m.group(0))
+            continue
+        if state is None:
+            if c in " \t":
+                if have:
+                    words.append("".join(cur))
+                    cur, have = [], False
+            elif c in "'\"":
+                state, have = c, True
+            else:
+                cur.append(c)
+                have = True
+        elif state == '"':
+            if c == '"':
+                state = None
+            else:
+                cur.append(c)
+        i += 1
+    if state is not None:
+        raise ValueError("unbalanced quotes")
+    if have:
+        words.append("".join(cur))
+    return words
+
+
+def evaluate(command: str, metas: list[KeyMeta], program: dict[str, Any] | None = None) -> RuleResult:
     if not metas:
         return RuleResult("deny", ["no secrets requested"])
     for m in metas:
@@ -169,6 +226,11 @@ def evaluate(command: str, metas: list[KeyMeta]) -> RuleResult:
         missing = [m.name for m in metas if not m.allow_cmd]
         if missing:
             return RuleResult("ask", [f"{', '.join(missing)} has no command allowlist, so it can't run automatically"])
+        if program is not None and not (program.get("path") and program["path"] != "builtin"
+                                        and program.get("root_owned")):
+            where = program.get("path") or "an unknown program"
+            return RuleResult("ask", [f"runs {where}, which isn't a root-owned system program, so it can't run "
+                                      "automatically"])
         return RuleResult("allow", ["simple command matching every key's allowlist"])
 
     asks = [m.name for m in metas if m.policy == "ask"]

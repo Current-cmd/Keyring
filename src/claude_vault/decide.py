@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -29,8 +30,9 @@ class Request:
     reason: str = ""
     cwd: str | None = None
     timeout: float = 120
-    path: str | None = None  # PATH of the calling Claude session
     client: dict[str, Any] = field(default_factory=dict)
+    # filled in by the vault (never by the caller): the program the command starts, see execenv.resolve_program
+    program: dict[str, Any] | None = None
 
 
 @dataclass
@@ -66,9 +68,17 @@ def _remember_file():
     return paths.config_dir() / "remembered.json"
 
 
-def _fingerprint(command: str, secrets: list[str], cwd: str | None = None) -> str:
-    # tied to the folder too: "./deploy.sh" approved in one repo must not run elsewhere
-    return hashlib.sha256(json.dumps([command.strip(), sorted(secrets), cwd or ""]).encode()).hexdigest()
+def _program_id(program: dict[str, Any] | None) -> list[Any]:
+    p = program or {}
+    return [p.get("path"), p.get("sha256")]
+
+
+def _fingerprint(command: str, secrets: list[str], cwd: str | None = None,
+                 program: dict[str, Any] | None = None) -> str:
+    # tied to the folder too: "./deploy.sh" approved in one repo must not run elsewhere; and to the exact program
+    # (path + hash when it isn't a system binary), so a swapped binary needs a fresh approval
+    return hashlib.sha256(json.dumps([command.strip(), sorted(secrets), cwd or "", _program_id(program)])
+                          .encode()).hexdigest()
 
 
 def _write_remembered(data: dict[str, Any]) -> None:
@@ -84,12 +94,23 @@ def load_remembered() -> dict[str, dict[str, Any]]:
     f = _remember_file()
     if not f.exists():
         return {}
-    return json.loads(f.read_text())
+    try:
+        data = json.loads(f.read_text())
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+        return data
+    except (OSError, ValueError) as e:
+        # a damaged file must not crash the request; treat it as "nothing remembered" (so: ask)
+        logging.getLogger("claude-vault").warning("ignoring unreadable remembered.json: %s", e)
+        return {}
 
 
-def remember(command: str, secrets: list[str], cwd: str | None = None) -> None:
+def remember(command: str, secrets: list[str], cwd: str | None = None,
+             program: dict[str, Any] | None = None) -> None:
     data = load_remembered()
-    data[_fingerprint(command, secrets, cwd)] = {"command": command.strip(), "secrets": sorted(secrets), "cwd": cwd or ""}
+    data[_fingerprint(command, secrets, cwd, program)] = {
+        "command": command.strip(), "secrets": sorted(secrets), "cwd": cwd or "",
+        "program": (program or {}).get("path")}
     _write_remembered(data)
 
 
@@ -99,22 +120,23 @@ def forget(fp: str) -> None:
         _write_remembered(data)
 
 
-def is_remembered(command: str, secrets: list[str], cwd: str | None = None) -> bool:
-    return _fingerprint(command, secrets, cwd) in load_remembered()
+def is_remembered(command: str, secrets: list[str], cwd: str | None = None,
+                  program: dict[str, Any] | None = None) -> bool:
+    return _fingerprint(command, secrets, cwd, program) in load_remembered()
 
 
 # ---- pipeline ------------------------------------------------------------
 
 async def decide(req: Request, metas: list[KeyMeta], *, model: DecisionModel | None,
                  human: HumanApprover | None, context: dict[str, Any] | None = None) -> Outcome:
-    rule = evaluate(req.command, metas)
+    rule = evaluate(req.command, metas, req.program)
     if rule.decision == "deny":
         return Outcome(False, "rule", rule.reasons, rule)
     if rule.decision == "allow":
         return Outcome(True, "rule", rule.reasons, rule)
 
     # rule.decision == "ask"
-    if not rule.danger and is_remembered(req.command, req.secrets, req.cwd):
+    if not rule.danger and is_remembered(req.command, req.secrets, req.cwd, req.program):
         return Outcome(True, "remembered", ["you chose 'always allow' for this exact command"], rule)
 
     verdict: ModelVerdict | None = None
@@ -126,8 +148,10 @@ async def decide(req: Request, metas: list[KeyMeta], *, model: DecisionModel | N
             verdict = ModelVerdict("review", False, {"error": f"{type(e).__name__}: {e}"})
         if verdict.verdict == "deny":
             return Outcome(False, "model", ["decision model flagged this request"], rule, verdict)
-        if verdict.verdict == "approve" and verdict.trusted and not rule.danger:
+        new_program = bool((context or {}).get("new_program"))
+        if verdict.verdict == "approve" and verdict.trusted and not rule.danger and not new_program:
             return Outcome(True, "model", ["decision model approved (fitted, routed auto)"], rule, verdict)
+        # a program never used with this key before always goes to you, whatever the model thinks
 
     if human is None:
         return Outcome(False, "none", rule.reasons + ["no approver configured (set up Telegram)"], rule, verdict)
@@ -135,7 +159,7 @@ async def decide(req: Request, metas: list[KeyMeta], *, model: DecisionModel | N
     answer = await human.ask(req, rule, verdict)
     if answer == "always":
         if not rule.danger:
-            remember(req.command, req.secrets, req.cwd)
+            remember(req.command, req.secrets, req.cwd, req.program)
         return Outcome(True, "human", ["approved by you (remembered)"], rule, verdict, answer)
     if answer == "approve":
         return Outcome(True, "human", ["approved by you"], rule, verdict, answer)

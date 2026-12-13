@@ -32,8 +32,9 @@ class RunBody(BaseModel):
     reason: str = Field(default="", max_length=2_000)
     cwd: str | None = None
     timeout: float = 120
-    path: str | None = Field(default=None, max_length=8_000)
     client: dict[str, Any] = Field(default_factory=dict)
+    # an older MCP server may still send "path": it is ignored (extra fields are dropped); commands always get
+    # the vault's fixed PATH
 
 
 def build_api(vault: Vault) -> FastAPI:

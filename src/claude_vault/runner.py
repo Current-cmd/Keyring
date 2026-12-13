@@ -11,10 +11,12 @@ import os
 import select
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
 
+from .execenv import build_env
 from .scrub import Scrubber
 
 MAX_OUTPUT = 100_000  # chars per stream returned to Claude
@@ -32,6 +34,7 @@ class RunResult:
     duration_s: float
     timed_out: bool
     truncated: bool
+    redactions: int = 0
 
 
 class RunnerError(Exception):
@@ -73,21 +76,25 @@ def _killpg(pid: int) -> None:
 
 
 def run(command: str, secrets: dict[str, str], cwd: str | None = None,
-        timeout: float = DEFAULT_TIMEOUT, path: str | None = None) -> RunResult:
+        timeout: float = DEFAULT_TIMEOUT, *, argv: list[str] | None = None,
+        scrub_values: dict[str, str] | None = None, passthrough: list[str] | tuple[str, ...] = (),
+        allow_unix_sockets: bool = False) -> RunResult:
+    """Run `command` with `secrets` in a minimal environment (see execenv) and scrub the output.
+
+    argv: run this exact argument list with no shell (used for auto-allowed simple commands).
+    scrub_values: every value to redact (defaults to `secrets`; the vault passes ALL stored values).
+    allow_unix_sockets: skip the seccomp shim that forbids AF_UNIX sockets (ssh-agent users opt in per key)."""
     timeout = max(1, min(float(timeout), MAX_TIMEOUT))
     if cwd and not os.path.isdir(cwd):
         raise RunnerError(f"working directory does not exist: {cwd}")
-    env = dict(os.environ)
-    for k in list(env):
-        if k.startswith("CLAUDE_VAULT_") and k != "CLAUDE_VAULT_HOME":
-            env.pop(k)
-    if path:
-        env["PATH"] = path
-    env.update(secrets)
-    scrub = Scrubber(secrets)
+    env = build_env(secrets, passthrough)
+    scrub = Scrubber(scrub_values if scrub_values is not None else secrets)
+    target = list(argv) if argv else ["/bin/bash", "-c", command]
+    if not allow_unix_sockets:
+        target = [sys.executable, "-I", "-m", "claude_vault.seccomp_exec", "--"] + target
     start = time.monotonic()
     try:
-        proc = subprocess.Popen(["/bin/bash", "-c", command], cwd=cwd or os.getcwd(), env=env,
+        proc = subprocess.Popen(target, cwd=cwd or os.getcwd(), env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True)
     except OSError as e:
@@ -144,4 +151,5 @@ def run(command: str, secrets: dict[str, str], cwd: str | None = None,
         duration_s=round(duration, 3),
         timed_out=timed_out,
         truncated=t1 or t2 or out_drop[0] > 0 or err_drop[0] > 0,
+        redactions=scrub.hits,
     )

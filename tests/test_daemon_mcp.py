@@ -37,13 +37,17 @@ async def _with_daemon(vault, fn):
 
 
 def test_mcp_roundtrip_through_socket(tmp_path):
-    Store().add("GH_TOKEN", SECRET, policy="allow", description="GitHub dev token", allow_cmd=r"\./leak\.sh")
-    vault = Vault()
+    Store().add("GH_TOKEN", SECRET, policy="ask", description="GitHub dev token")
+
+    class Yes:
+        async def ask(self, req, rule, model):
+            return "approve"
+    vault = Vault(human=Yes())
 
     async def go():
         assert stat.S_IMODE(os.stat(paths.socket_path()).st_mode) & 0o077 == 0  # owner-only
         listed = await server.list_secrets()
-        assert listed == [{"name": "GH_TOKEN", "policy": "allow", "description": "GitHub dev token"}]
+        assert listed == [{"name": "GH_TOKEN", "policy": "ask", "description": "GitHub dev token"}]
         res = await server.run_with_secrets(
             command='./leak.sh', secrets=["GH_TOKEN"],
             reason="test", ctx=_Ctx(), cwd=str(tmp_path))
@@ -56,7 +60,8 @@ def test_mcp_roundtrip_through_socket(tmp_path):
     assert "token is set" in res["stdout"]
     assert SECRET not in json.dumps(res) and "[REDACTED:GH_TOKEN]" in res["stdout"]
     e = AuditLog().tail(1)[0]
-    assert e["approved"] and e["decided_by"] == "rule" and e["cwd"] == str(tmp_path)
+    assert e["approved"] and e["decided_by"] == "human" and e["cwd"] == str(tmp_path)
+    assert e["program"] == str(tmp_path / "leak.sh") and e["program_sha256"]
     assert SECRET not in json.dumps(e)
 
 

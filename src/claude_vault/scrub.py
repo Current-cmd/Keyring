@@ -14,6 +14,8 @@ import base64
 import binascii
 import codecs
 import json
+import re
+import unicodedata
 from urllib.parse import quote, quote_plus
 
 MIN_ENCODED_LEN = 6  # don't redact tiny fragments that would hit random text
@@ -48,14 +50,26 @@ def variants(value: str) -> set[str]:
     out |= {quote(value, safe=""), quote_plus(value, safe="")}
     h = binascii.hexlify(raw).decode()
     out |= {h, h.upper()}
-    spaced = " ".join(h[i:i + 2] for i in range(0, len(h), 2))
-    out |= {spaced, spaced.upper()}
+    for sep in (" ", ":", "-"):
+        joined = sep.join(h[i:i + 2] for i in range(0, len(h), 2))
+        out |= {joined, joined.upper()}
     out.add(json.dumps(value)[1:-1])
     # deliberate-but-cheap transforms (defense in depth; the real gate is the rules + a human)
     out.add(value[::-1])
     out |= {base64.b32encode(raw).decode(), base64.b32encode(raw).decode().rstrip("=")}
     out.add(codecs.encode(value, "rot13"))
     return {v for v in out if v and (v == value or len(v) >= MIN_ENCODED_LEN)}
+
+
+# ANSI escape sequences (CSI ... final byte, OSC ... BEL/ST) and invisible format characters (zero-width, bidi
+# controls) would let a value be split so that it no longer matches as a substring. They are removed from the
+# output before matching; Claude doesn't need terminal colours.
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+
+
+def normalise(text: str) -> str:
+    text = _ANSI.sub("", text)
+    return "".join(c for c in text if unicodedata.category(c) != "Cf")
 
 
 class Scrubber:
@@ -69,9 +83,12 @@ class Scrubber:
         # longest first so a full base64 blob is replaced before its fragments
         self._pairs = sorted(set(pairs), key=lambda p: len(p[0]), reverse=True)
         self.max_len = max((len(p[0]) for p in self._pairs), default=0)
+        self.hits = 0  # how many values were redacted so far (a key in output is a warning sign)
 
     def __call__(self, text: str) -> str:
+        text = normalise(text)
         for needle, name in self._pairs:
             if needle in text:
+                self.hits += text.count(needle)
                 text = text.replace(needle, f"[REDACTED:{name}]")
         return text

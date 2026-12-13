@@ -63,6 +63,8 @@ def test_key_lifecycle_never_returns_value_and_is_audited():
             assert r.json()["policy"] == "deny"
             bodies.append(r.text)
             r = await c.post("/keys/OPENAI_API_KEY/rename", json={"new_name": "OAI"})
+            assert r.status_code == 428  # renaming needs a Telegram code now
+            r = await c.post("/keys/OPENAI_API_KEY/rename", json={"new_name": "OAI", "code": vault.notifier.code})
             assert r.json()["name"] == "OAI"
             # bad requests must not echo the value either
             r = await c.post("/keys", json={"name": "lower", "value": SECRET})
@@ -74,7 +76,8 @@ def test_key_lifecycle_never_returns_value_and_is_audited():
             r = await c.post("/keys", json={"name": "X" * 80, "value": SECRET})
             bodies.append(r.text)
             bodies.append((await c.get("/audit?limit=50")).text)
-            assert (await c.delete("/keys/OAI")).status_code == 200
+            assert (await c.delete("/keys/OAI")).status_code == 428
+            assert (await c.delete(f"/keys/OAI?code={vault.notifier.code}")).status_code == 200
             assert (await c.get("/keys")).json() == []
             return bodies
     bodies = run(go())
@@ -410,11 +413,14 @@ def test_loosening_needs_code_tightening_does_not():
             # tightening and harmless edits: no code
             assert (await c.patch("/keys/B", json={"policy": "ask"})).status_code == 200
             assert (await c.patch("/keys/B", json={"policy": "deny", "description": "x"})).status_code == 200
-            assert (await c.post("/keys/C/rename", json={"new_name": "C2"})).status_code == 200
+            assert (await c.post("/keys/C/rename", json={"new_name": "C2"})).status_code == 428  # needs a code
+            r = await c.post("/keys/C/rename", json={"new_name": "C2", "code": note.code})
+            assert r.status_code == 200
             assert (await c.post("/keys/C2/rotate", json={"value": "n"})).status_code == 200
             assert (await c.post("/keys", json={"name": "D", "value": "v", "policy": "ask"})).status_code == 200
             assert (await c.post("/keys", json={"name": "E", "value": "v", "policy": "deny"})).status_code == 200
-            assert (await c.delete("/keys/D")).status_code == 200
+            assert (await c.delete("/keys/D")).status_code == 428  # needs a code
+            assert (await c.delete(f"/keys/D?code={note.code}")).status_code == 200
             # adding an allow key needs a code
             body = {"name": "F", "value": SECRET, "policy": "allow", "allow_cmd": "echo hi"}
             assert (await c.post("/keys", json=body)).status_code == 428

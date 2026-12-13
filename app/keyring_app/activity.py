@@ -166,8 +166,9 @@ class ActivityPage(Gtk.Box):
         def lab(approve: bool, risk: str):
             def go():
                 pop.popdown()
-                self.ctx.run(lambda: self.ctx.api.post("/labels", {"hash": e["hash"], "approve": approve, "risk": risk}),
-                             lambda _: self.ctx.toast("Label saved. It's used the next time you train the model."))
+                self.ctx.coded(lambda code: self.ctx.api.post(
+                    "/labels", {"hash": e["hash"], "approve": approve, "risk": risk, **({"code": code} if code else {})}),
+                    lambda _: self.ctx.toast("Label saved. It's used the next time you train the model."))
             return go
         box.append(button("Should be approved", "quiet-btn", on_click=lab(True, "routine")))
         box.append(button("Should be denied", "quiet-btn", on_click=lab(False, "unusual")))

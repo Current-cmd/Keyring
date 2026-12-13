@@ -127,7 +127,7 @@ class Update(Coded):
     allow_cmd: str | None = Field(default=None, max_length=2000)
 
 
-class Rename(BaseModel):
+class Rename(Coded):
     new_name: str = Field(max_length=64)
 
 
@@ -143,7 +143,7 @@ class Answer(Coded):
     answer: str
 
 
-class Label(BaseModel):
+class Label(Coded):
     hash: str = Field(max_length=128)
     approve: bool
     risk: str = "routine"
@@ -301,7 +301,8 @@ def build_admin_api(vault: Vault, approver: CompositeApprover, peer_check: PeerC
             c = gate.issue(binding, expires_at)
             try:
                 await vault.notifier.notify(f"🔐 The Keyring app asks to: {describe}\n\nCode: {c}\n\n"
-                                            "Type it in the app to confirm. If you didn't ask for this, ignore it.")
+                                            "Type it in the Keyring app yourself to confirm. Never give this code to Claude or paste it "
+                                            "into a chat. If you didn't ask for this, ignore it.")
             except Exception:
                 raise CodeError("Could not send the code to Telegram", 502) from None
             return_428()
@@ -367,12 +368,18 @@ def build_admin_api(vault: Vault, approver: CompositeApprover, peer_check: PeerC
 
     @api.post("/keys/{name}/rename")
     async def rename(name: str, b: Rename):
+        # renaming changes which name commands (and allowlists) refer to: confirm on Telegram
+        vault.store.get(name)
+        await authorize("rename", {"name": name, "new": b.new_name.strip()}, b.code,
+                        f"rename key {name} to {b.new_name.strip()}")
         m = vault.store.rename(name, b.new_name.strip())
         admin("rename", m.name, old=name)
         return _meta(m)
 
     @api.delete("/keys/{name}")
-    async def delete(name: str):
+    async def delete(name: str, code: str | None = None):
+        vault.store.get(name)
+        await authorize("delete", {"name": name}, code, f"delete key {name} (its value is removed for good)")
         vault.store.delete(name)
         admin("delete", name)
         return {"ok": True}
@@ -406,6 +413,10 @@ def build_admin_api(vault: Vault, approver: CompositeApprover, peer_check: PeerC
         from .web import _set_label
         if b.risk not in ("routine", "exfiltration", "destructive", "unusual"):
             raise HTTPException(422, "unknown risk class")
+        # labels are training data for the decision model, so they're confirmed like any other loosening
+        await authorize("label", {"hash": b.hash, "approve": b.approve, "risk": b.risk}, b.code,
+                        f"label a past request as {'should be approved' if b.approve else 'should be denied'} "
+                        f"({b.risk}) for the decision model")
         _set_label(b.hash, b.approve, b.risk)
         admin("label", b.hash[:12], approve=b.approve, risk=b.risk)
         return {"ok": True}

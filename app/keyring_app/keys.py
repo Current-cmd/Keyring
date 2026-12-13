@@ -313,15 +313,16 @@ class KeysPage(Gtk.Box):
                     self.selected = new
                     self.ctx.toast(f"Renamed to {new}")
                     self.refresh()
-                self.ctx.run(lambda: self.ctx.api.post(f"/keys/{name}/rename", {"new_name": new}), ok)
+                self.ctx.coded(lambda code: self.ctx.api.post(
+                    f"/keys/{name}/rename", {"new_name": new, **({"code": code} if code else {})}), ok)
         dlg.connect("response", resp)
         dlg.present(self.ctx.window)
 
     def delete(self, name: str) -> None:
         def go():
             self.selected = None
-            self.ctx.run(lambda: self.ctx.api.delete(f"/keys/{name}"),
-                         lambda _: (self.ctx.toast(f"Deleted {name}"), self.refresh()))
+            self.ctx.coded(lambda code: self.ctx.api.delete(f"/keys/{name}" + (f"?code={code}" if code else "")),
+                           lambda _: (self.ctx.toast(f"Deleted {name}"), self.refresh()))
         self.ctx.confirm(f"Delete {name}?", "Its value is removed from your keyring and any command using it will stop working. "
                          "This can't be undone.", "Delete key", go)
 
