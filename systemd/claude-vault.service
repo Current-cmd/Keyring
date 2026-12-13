@@ -1,0 +1,19 @@
+[Unit]
+Description=claude-vault secrets daemon (socket API, web UI, Telegram, Laya)
+Documentation=file://%h/Developer/claude-vault/README.md
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/Developer/claude-vault/.venv/bin/claude-vault serve
+UnsetEnvironment=PYTHONPATH
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+# light hardening that doesn't get in the way of the commands it runs for you
+NoNewPrivileges=yes
+LockPersonality=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

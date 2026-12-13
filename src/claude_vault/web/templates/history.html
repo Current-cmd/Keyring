@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>History
+  {% if chain_ok %}<span class="badge ok" title="{{ chain_msg }}">✔ log intact</span>
+  {% else %}<span class="badge bad" title="{{ chain_msg }}">✘ log tampered</span>{% endif %}
+</h1>
+<p class="sub">Every key use and every change, newest first. {{ chain_msg }}.
+Label past requests to teach the decision model what you consider routine.</p>
+
+<form method="get" class="inline" style="margin-bottom:14px">
+  <select name="key"><option value="">all keys</option>{% for k in keys %}<option {{ 'selected' if f.key == k }}>{{ k }}</option>{% endfor %}</select>
+  <select name="decision">
+    <option value="">all outcomes</option>
+    <option value="approved" {{ 'selected' if f.decision == 'approved' }}>approved</option>
+    <option value="denied" {{ 'selected' if f.decision == 'denied' }}>denied</option>
+  </select>
+  <select name="by">
+    <option value="">decided by anyone</option>
+    {% for b in ['rule', 'remembered', 'model', 'human', 'none'] %}<option {{ 'selected' if f.by == b }}>{{ b }}</option>{% endfor %}
+  </select>
+  <button>Filter</button>
+</form>
+
+<table>
+  <tr><th>When</th><th>Outcome</th><th>Keys</th><th>Command / action</th><th>Why</th><th>Label for training</th></tr>
+  {% for e in rows %}
+  {% if e.event == 'run' %}
+  <tr>
+    <td class="muted mono">{{ e.ts[:19].replace('T', ' ') }}</td>
+    <td>{% if e.approved %}<span class="ok">✔ approved</span>{% else %}<span class="bad">✘ denied</span>{% endif %}
+        <br><span class="chip">{{ e.decided_by }}</span>
+        {% if e.exit_code is not none %}<br><span class="muted">exit {{ e.exit_code }}</span>{% endif %}</td>
+    <td class="mono">{{ e.secrets|join(', ') }}</td>
+    <td><div class="cmd mono">{{ e.command }}</div>
+        <div class="muted">{{ e.cwd }}{% if e.reason %} · “{{ e.reason }}”{% endif %}</div></td>
+    <td class="muted">{{ (e.reasons or [])|join('; ') }}
+        {% if e.model %}<br>🧠 {{ e.model.verdict }}{% if e.model.details and e.model.details.p_approve is defined %} (p={{ '%.2f'|format(e.model.details.p_approve) }}){% endif %}{% endif %}</td>
+    <td>
+      {% set lab = labels.get(e.hash) %}
+      {% if lab %}<span class="chip">{{ 'routine' if lab.approve == 'yes' else 'should deny' }}{% if lab.approve == 'no' %} · {{ lab.risk }}{% endif %}</span>{% endif %}
+      <form method="post" action="/history/label" class="inline" style="margin-top:4px">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="hash" value="{{ e.hash }}">
+        <input type="hidden" name="approve" value="yes"><input type="hidden" name="risk" value="routine">
+        <button title="This is a normal use I'd approve">👍</button>
+      </form>
+      <form method="post" action="/history/label" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="hash" value="{{ e.hash }}">
+        <input type="hidden" name="approve" value="no">
+        <select name="risk"><option>unusual</option><option>exfiltration</option><option>destructive</option></select>
+        <button title="This should be denied">👎</button>
+      </form>
+    </td>
+  </tr>
+  {% else %}
+  <tr>
+    <td class="muted mono">{{ e.ts[:19].replace('T', ' ') }}</td>
+    <td><span class="chip">{{ e.event }}</span></td>
+    <td class="mono">{{ e.key or '' }}</td>
+    <td>{{ e.action or '' }}{% if e.policy %} → <span class="{{ e.policy }}">{{ e.policy }}</span>{% endif %}
+        {% if e.via %}<span class="muted"> via {{ e.via }}</span>{% endif %}</td>
+    <td></td><td></td>
+  </tr>
+  {% endif %}
+  {% else %}
+  <tr><td colspan="6" class="muted">Nothing here yet.</td></tr>
+  {% endfor %}
+</table>
+{% endblock %}

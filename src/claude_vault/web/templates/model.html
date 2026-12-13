@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Decision model <span class="muted" style="font-weight:400;font-size:14px">Laya</span></h1>
+<p class="sub">Checks requests for keys set to <b>ask</b>. Rules always run first, and risky-looking commands always come to you.</p>
+
+<div class="panel">
+  {% if m is none %}
+    <span class="bad">Not loaded.</span>
+  {% elif not m.ready %}
+    <span class="ask">⏳ Loading…</span> {{ m.error or '' }}
+  {% elif m.trusted %}
+    <span class="ok">✔ Trained and trusted</span> (version <span class="mono">{{ m.info.version }}</span>).
+    It auto-approves routine requests and sends everything else to you.
+  {% else %}
+    <span class="ask">● Advisory only</span>
+    {% if m.info.version %}(version <span class="mono">{{ m.info.version }}</span> wasn't confident enough to auto-approve){% else %}(not trained yet){% endif %}.
+    It can flag or block clearly harmful requests but <b>never approves</b> anything on its own.
+  {% endif %}
+</div>
+
+<h2>Training data</h2>
+<div class="panel">
+  <p><b>{{ rows }}</b> labelled decisions ({{ yes }} approve / {{ no }} deny). Laya needs at least <b>{{ need }}</b> to train;
+     a few hundred are needed before it becomes confident enough to auto-approve.</p>
+  <p class="muted">Every time you approve or deny on Telegram it becomes a label. You can also label past requests on the
+     <a href="/history">History</a> page. Decisions made by rules or by the model itself are never used, so it can't train itself.</p>
+  <form method="post" action="/model/train" class="inline">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="primary" {{ 'disabled' if rows < need or m is none or not m.ready }}>Train on my decisions</button>
+  </form>
+</div>
+
+<h2>Versions</h2>
+{% if versions %}
+<table>
+  <tr><th>Version</th><th>Trained</th><th>Rows</th><th>Auto-approve</th><th>Heads served</th><th></th></tr>
+  {% for v in versions %}
+  <tr>
+    <td class="mono">{{ v.version }}{% if m and m.info.version == v.version %} <span class="chip">active</span>{% endif %}</td>
+    <td class="muted">{{ v.trained_at[:16].replace('T', ' ') }}</td>
+    <td>{{ v.n_rows }}</td>
+    <td>{% if v.trusted %}<span class="ok">yes</span>{% else %}<span class="muted">no</span>{% endif %}</td>
+    <td class="mono">{{ (v.served or [])|join(', ') or '—' }}</td>
+    <td><form method="post" action="/model/activate" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="version" value="{{ v.version }}">
+      <button>Use this</button></form></td>
+  </tr>
+  {% endfor %}
+</table>
+<form method="post" action="/model/activate" class="inline" style="margin-top:10px">
+  <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="version" value="">
+  <button class="danger">Go back to untrained (advisory only)</button>
+</form>
+{% else %}<p class="muted">No trained versions yet.</p>{% endif %}
+
+<h2>Recent decisions made by the model</h2>
+{% if recent %}
+<table>
+  <tr><th>When</th><th>Outcome</th><th>Keys</th><th>Command</th><th>Score</th></tr>
+  {% for e in recent %}
+  <tr>
+    <td class="muted mono">{{ e.ts[:19].replace('T', ' ') }}</td>
+    <td>{% if e.approved %}<span class="ok">✔</span>{% else %}<span class="bad">✘</span>{% endif %}</td>
+    <td class="mono">{{ e.secrets|join(', ') }}</td>
+    <td class="cmd mono">{{ e.command }}</td>
+    <td class="muted">{% if e.model and e.model.details %}p={{ e.model.details.p_approve }} · {{ e.model.details.risk }}{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+<p class="muted">Disagree with one? Label it on the <a href="/history">History</a> page, then retrain.</p>
+{% else %}<p class="muted">None yet.</p>{% endif %}
+{% endblock %}

@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Settings</h1>
+<p class="sub">Secrets for these settings (like the Telegram bot token) live in the keyring, not in config files.</p>
+
+<h2>Telegram</h2>
+<div class="panel">
+  {% if tg_ok %}
+    <p><span class="ok">✔ Configured</span> (chat id <span class="mono">{{ cfg.telegram.chat_id }}</span>)
+       {% if approver %}· <span class="ok">active in the daemon</span>{% else %}· <span class="bad">restart the daemon to activate</span>{% endif %}</p>
+    <form method="post" action="/settings/telegram-test" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><button>Send test message</button>
+    </form>
+  {% else %}
+    <p><span class="bad">Not set up.</span> Without Telegram, keys with policy <b>ask</b> are always denied.</p>
+    <p>In a terminal run <code>claude-vault telegram setup</code> (the bot token is entered at a hidden prompt), then
+       <code>systemctl --user restart claude-vault</code>.</p>
+  {% endif %}
+  <form method="post" action="/settings/timeout" class="inline" style="margin-top:12px">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    Auto-deny approval requests after
+    <input type="number" name="seconds" min="15" max="900" value="{{ cfg.telegram.approval_timeout_s }}" style="width:90px"> seconds
+    <button>Save</button>
+  </form>
+</div>
+
+<h2>Decision model</h2>
+<div class="panel">
+  {% if model_loaded %}<span class="ok">✔ Loaded</span> – see the <a href="/model">Model</a> page.
+  {% else %}<span class="muted">Not loaded.</span> See the <a href="/model">Model</a> page.{% endif %}
+</div>
+
+<h2>“Always allow” commands</h2>
+{% if remembered %}
+<table>
+  <tr><th>Command</th><th>Keys</th><th></th></tr>
+  {% for fp, r in remembered.items() %}
+  <tr>
+    <td class="cmd mono">{{ r.command }}</td><td class="mono">{{ r.secrets|join(', ') }}</td>
+    <td><form method="post" action="/settings/forget" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fp" value="{{ fp }}">
+      <button class="danger">Remove</button></form></td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}<p class="muted">None. Tap “Always allow” on a Telegram approval to add one.</p>{% endif %}
+{% endblock %}

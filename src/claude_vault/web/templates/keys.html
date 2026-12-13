@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Keys</h1>
+<p class="sub">Values are stored in your system keyring and are write-only here: you can replace them, never view them.
+Claude only ever sees key names.</p>
+
+<div class="panel">
+  <form method="post" action="/keys/add" class="grid" autocomplete="off">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Name<input name="name" placeholder="OPENAI_API_KEY" pattern="[A-Z_][A-Z0-9_]{0,63}" required></label>
+    <label>Value<input type="password" name="value" required autocomplete="new-password"></label>
+    <label>Policy
+      <select name="policy">{% for p in policies %}<option value="{{ p }}" {{ 'selected' if p == 'ask' }}>{{ p }}</option>{% endfor %}</select>
+    </label>
+    <label>Description<input name="description" placeholder="what it's for"></label>
+    <label>Command allowlist (regex, whole command; needed for allow)<input name="allow_cmd" placeholder="curl -sS -H &quot;Authorization: Bearer \$OPENAI_API_KEY&quot; https://api\.openai\.com/v1/[a-z/]+"></label>
+    <button class="primary">Add key</button>
+  </form>
+  <p class="muted" style="margin:10px 0 0">
+    <b>allow</b>: runs automatically only for a single simple command that fully matches its allowlist (required) ·
+    <b>ask</b>: the model or you (via Telegram) approve each use ·
+    <b>deny</b>: never used.
+  </p>
+</div>
+
+<h2>{{ keys|length }} key{{ '' if keys|length == 1 else 's' }}</h2>
+{% if keys %}
+<table>
+  <tr><th>Name</th><th>Policy</th><th>Description</th><th>Command allowlist</th><th>Updated</th><th></th></tr>
+  {% for k in keys %}
+  <tr>
+    <td class="mono"><b>{{ k.name }}</b></td>
+    <td><span class="chip {{ k.policy }}">{{ k.policy }}</span></td>
+    <td>{{ k.description or '—' }}</td>
+    <td class="mono">{{ k.allow_cmd or '—' }}</td>
+    <td class="muted">{{ k.updated[:16].replace('T', ' ') }}</td>
+    <td>
+      <details>
+        <summary>Edit</summary>
+        <form method="post" action="/keys/{{ k.name }}/edit" class="grid">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <label>Policy<select name="policy">{% for p in policies %}<option {{ 'selected' if p == k.policy }}>{{ p }}</option>{% endfor %}</select></label>
+          <label>Description<input name="description" value="{{ k.description }}"></label>
+          <label>Command allowlist<input name="allow_cmd" value="{{ k.allow_cmd }}"></label>
+          <button>Save</button>
+        </form>
+        <br>
+        <form method="post" action="/keys/{{ k.name }}/rotate" class="inline" autocomplete="off">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="password" name="value" placeholder="new value" required autocomplete="new-password">
+          <button>Replace value</button>
+        </form>
+        <br><br>
+        <form method="post" action="/keys/{{ k.name }}/rename" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input name="new_name" placeholder="NEW_NAME" pattern="[A-Z_][A-Z0-9_]{0,63}" required>
+          <button>Rename</button>
+        </form>
+        <br><br>
+        <form method="post" action="/keys/{{ k.name }}/delete" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input name="confirm" placeholder="type {{ k.name }}" required>
+          <button class="danger">Delete</button>
+        </form>
+      </details>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p class="muted">No keys yet. Add one above, or import a .env file with <code>claude-vault import path/to/.env</code>.</p>
+{% endif %}
+{% endblock %}
