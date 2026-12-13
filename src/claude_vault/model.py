@@ -257,8 +257,11 @@ def training_rows(audit, store, labels: dict[str, dict[str, Any]]) -> list[dict[
 
 # ---- UI + CLI ----------------------------------------------------------------
 
+from fastapi import Request as HTTPRequest  # noqa: E402  (module level: annotations are strings here)
+
+
 def add_ui_routes(app, vault, render, back) -> None:
-    from fastapi import Form, Request as HTTPRequest
+    from fastapi import Form
     from fastapi.responses import HTMLResponse
 
     from .web import _labels

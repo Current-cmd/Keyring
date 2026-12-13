@@ -162,7 +162,7 @@ def test_real_socket_peercred_roundtrip():
 def test_mcp_socket_has_no_admin_routes():
     vault = Vault()
     paths_ = {r.path for r in build_api(vault).routes}
-    assert paths_ == {"/health", "/secrets", "/run"}
+    assert paths_ == {"/health", "/secrets", "/run", "/leak"}  # /leak only takes key names, never values
     admin_paths = {r.path for r in adm.build_admin_api(vault, CompositeApprover(), lambda u, p: (True, "")).routes}
     assert "/keys" in admin_paths and "/run" not in admin_paths
 
@@ -445,3 +445,19 @@ def test_loosening_refused_without_telegram():
             assert (await c.patch("/keys/A", json={"description": "ok"})).status_code == 200
     run(go())
     assert vault.store.get("A").policy == "deny"
+
+
+def test_leak_endpoint_alerts_once_a_minute_for_known_keys_only():
+    vault, _, _ = make()
+    vault.store.add("K", SECRET, policy="ask")
+    api = build_api(vault)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://x") as c:
+            await c.post("/leak", json={"tool": "Bash", "keys": ["NOPE"]})
+            await c.post("/leak", json={"tool": "Bash", "keys": ["K"]})
+            await c.post("/leak", json={"tool": "Bash", "keys": ["K"]})
+    run(go())
+    assert len(vault.notifier.msgs) == 1 and "K" in vault.notifier.msgs[0]
+    leaks = [e for e in vault.audit.iter() if e.get("event") == "leak"]
+    assert [e["secrets"] for e in leaks] == [["K"], ["K"]]

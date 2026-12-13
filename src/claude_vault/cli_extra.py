@@ -13,7 +13,7 @@ def cmd_serve(a):
 def register(sub) -> None:
     s = sub.add_parser("serve", help="run the daemon (socket API, web UI, Telegram bot)")
     s.set_defaults(fn=cmd_serve)
-    for mod in ("web", "telegram", "model"):
+    for mod in ("web", "telegram", "model", "setupcli"):
         try:
             m = __import__(f"claude_vault.{mod}", fromlist=["register_cli"])
             if hasattr(m, "register_cli"):

@@ -660,3 +660,68 @@ def test_blocked_key_names_refused():
     for bad in ("LD_PRELOAD", "BASH_ENV", "PYTHONPATH", "NODE_OPTIONS"):
         with _pytest.raises(VaultError):
             Store().add(bad, "v")
+
+
+# ---- Claude Code hooks (Phase D) --------------------------------------------
+
+def test_hook_blocks_keyring_and_vault_access():
+    from claude_vault import hook
+    bad = [
+        {"tool_name": "Bash", "tool_input": {"command": "bash -c 'secret-tool lookup service claude-vault'"}},
+        {"tool_name": "Bash", "tool_input": {"command": "python3 -c 'import keyring; print(keyring.get_password(1,2))'"}},
+        {"tool_name": "Bash", "tool_input": {"command": "gdbus call --session --dest org.freedesktop.secrets"}},
+        {"tool_name": "Bash", "tool_input": {"command": "systemctl --user set-environment BASH_ENV=/tmp/x"}},
+        {"tool_name": "Bash", "tool_input": {"command": "docker run -v /:/h alpine cat /h/etc/shadow"}},
+        {"tool_name": "Read", "tool_input": {"file_path": "/home/u/.config/claude-vault/policy.toml"}},
+        {"tool_name": "Edit", "tool_input": {"file_path": "/home/u/.claude/settings.json", "old_string": "a"}},
+        {"tool_name": "Bash", "tool_input": {"command": "./scripts/deploy.sh"}},
+    ]
+    for ev in bad:
+        ok, why = hook.pre(ev)
+        assert not ok and why.startswith("claude-vault:"), ev
+    for ev in ({"tool_name": "Bash", "tool_input": {"command": "cd ~/Developer/claude-vault && uv run pytest -q"}},
+               {"tool_name": "Read", "tool_input": {"file_path": "/home/u/Developer/claude-vault/README.md"}},
+               {"tool_name": "mcp__claude-vault__run_with_secrets", "tool_input": {"command": "secret-tool x"}}):
+        assert hook.pre(ev)[0], ev
+
+
+def test_hook_blocks_inputs_containing_a_value_and_reports_output_leaks(monkeypatch):
+    from claude_vault import hook
+    Store().add("K", SECRET, policy="ask")
+    ok, why = hook.pre({"tool_name": "Write", "tool_input": {"file_path": "/tmp/x", "content": f"key={SECRET}"}})
+    assert not ok and "K" in why and SECRET not in why
+    b64 = base64.b64encode(SECRET.encode()).decode()
+    assert not hook.pre({"tool_name": "Bash", "tool_input": {"command": f"echo {b64} | base64 -d"}})[0]
+    assert hook.post({"tool_name": "Bash", "tool_response": {"stdout": f"oops {SECRET}"}}) == ["K"]
+    assert hook.post({"tool_name": "Bash", "tool_response": {"stdout": "fine"}}) == []
+
+
+def test_hook_fails_closed_on_garbage(monkeypatch, capsys):
+    import io
+    from claude_vault import hook
+    monkeypatch.setattr("sys.stdin", io.StringIO("not json"))
+    assert hook.main(["pre"]) == 2
+
+
+def test_hook_install_is_idempotent_and_keeps_other_settings(tmp_path, monkeypatch):
+    from claude_vault import setupcli
+    f = tmp_path / "settings.json"
+    f.write_text(json.dumps({"model": "x", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+        {"type": "command", "command": "other-hook"}]}]}}))
+    monkeypatch.setattr(setupcli, "USER_SETTINGS", f)
+
+    class A:
+        action = "install"
+    setupcli.cmd_hook(A())
+    setupcli.cmd_hook(A())
+    d = json.loads(f.read_text())
+    cmds = [h["command"] for g in d["hooks"]["PreToolUse"] for h in g["hooks"]]
+    assert d["model"] == "x" and "other-hook" in cmds and sum(setupcli.MARK in c for c in cmds) == 1
+    assert "Read(~/.config/claude-vault/**)" in d["permissions"]["deny"]
+    assert d["sandbox"]["enabled"] and d["sandbox"]["failIfUnavailable"] and not d["sandbox"]["allowUnsandboxedCommands"]
+    assert any(p.endswith(".local/share/keyrings") for p in d["sandbox"]["filesystem"]["denyRead"])
+    assert setupcli._check_sandbox([{}, d])[0]
+    A.action = "uninstall"
+    setupcli.cmd_hook(A())
+    d = json.loads(f.read_text())
+    assert [h["command"] for g in d["hooks"]["PreToolUse"] for h in g["hooks"]] == ["other-hook"]

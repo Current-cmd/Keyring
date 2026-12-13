@@ -18,8 +18,10 @@ fi
 echo "deploying $(git -C "$REPO" rev-parse --short HEAD) into $VENV"
 mkdir -p "$APP_DIR"
 chmod 700 "$APP_DIR"
-# --no-editable builds a wheel from src/ and copies it in; torch etc. come from uv's cache
-(cd "$REPO" && env -u PYTHONPATH UV_PROJECT_ENVIRONMENT="$VENV" uv sync --frozen --no-dev --no-editable --extra model)
+# --no-editable builds a wheel from src/ and copies it in. UV_LINK_MODE=copy: by default uv hard-links files from
+# its cache, so anything that can write to ~/.cache/uv could change the installed daemon.
+(cd "$REPO" && env -u PYTHONPATH UV_LINK_MODE=copy UV_PROJECT_ENVIRONMENT="$VENV" \
+    uv sync --frozen --no-dev --no-editable --reinstall --extra model)
 git -C "$REPO" rev-parse HEAD > "$APP_DIR/DEPLOYED_COMMIT"
 
 install -m 0644 "$REPO/systemd/claude-vault.service" "$HOME/.config/systemd/user/claude-vault.service"

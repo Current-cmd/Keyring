@@ -26,6 +26,11 @@ from .service import Vault
 log = logging.getLogger("claude-vault")
 
 
+class LeakBody(BaseModel):
+    tool: str = Field(default="", max_length=100)
+    keys: list[str] = Field(default_factory=list, max_length=20)
+
+
 class RunBody(BaseModel):
     command: str = Field(min_length=1, max_length=20_000)
     secrets: list[str] = Field(min_length=1, max_length=20)
@@ -51,6 +56,24 @@ def build_api(vault: Vault) -> FastAPI:
     @api.post("/run")
     async def run(body: RunBody):
         return await vault.run_with_secrets(Request(**body.model_dump()))
+
+    last_leak = [0.0]
+
+    @api.post("/leak")
+    async def leak(body: LeakBody):
+        """The PostToolUse hook saw a key value in a tool's output. Only names come in; at most one alert a minute
+        (anyone who can reach this socket could call it)."""
+        import time
+        known = {m.name for m in vault.store.list()}
+        keys = sorted(k for k in body.keys if k in known)
+        if not keys:
+            return {"ok": True}
+        vault.audit.append({"event": "leak", "tool": body.tool, "secrets": keys})
+        if time.time() - last_leak[0] > 60:
+            last_leak[0] = time.time()
+            await vault.alert(f"🚨 claude-vault: the value of {', '.join(keys)} appeared in the output of Claude's "
+                              f"{body.tool or 'tool'} call (outside the vault). Rotate it.")
+        return {"ok": True}
 
     return api
 
