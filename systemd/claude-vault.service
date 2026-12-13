@@ -5,8 +5,10 @@ After=default.target
 
 [Service]
 Type=simple
-ExecStart=%h/Developer/claude-vault/.venv/bin/claude-vault serve
-UnsetEnvironment=PYTHONPATH
+# non-editable install made by scripts/deploy.sh; editing the repo does not change the running daemon
+ExecStart=%h/.local/share/claude-vault-app/venv/bin/claude-vault serve
+# anything set with `systemctl --user set-environment` would otherwise reach the daemon and the commands it runs
+UnsetEnvironment=PYTHONPATH PYTHONHOME PYTHONSTARTUP BASH_ENV ENV LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT NODE_OPTIONS PERL5OPT PERL5LIB RUBYOPT IFS CDPATH
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=5
